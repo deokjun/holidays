@@ -39,6 +39,8 @@ FIXED_DAYS = ("01-01", "03-01", "05-05", "06-06", "08-15", "10-03", "10-09", "12
 PAGE_SIZE = 100
 MAX_PAGES = 5
 TIMEOUT_SECONDS = 30
+# 제헌절은 2026년부터 다시 공휴일이다. 특일 정보 API 가 주지 않을 수 있어 게시 전에 확인한다.
+CONSTITUTION_DAY_FROM = 2026
 RECORD_INTERVAL = timedelta(days=6, hours=12)
 KST = timezone(timedelta(hours=9))
 
@@ -85,9 +87,16 @@ def parse_page(body):
     return items, int(total)
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """인증키가 든 요청이 다른 곳으로 가지 않도록 리다이렉트를 따라가지 않는다."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def http_get(url):
     try:
-        with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
+        with urllib.request.build_opener(NoRedirect).open(url, timeout=TIMEOUT_SECONDS) as response:
             return response.read(1_000_000)
     except urllib.error.HTTPError as error:
         # 닫지 않은 HTTPError 는 정리될 때 URL 이 든 경고를 낸다.
@@ -103,13 +112,24 @@ def normalize_key(key):
     return urllib.parse.unquote(key) if "%" in key else key
 
 
+def leaks_key(text, key):
+    """text 에 인증키가 원문이나 URL 인코딩 꼴로 들어 있는지 본다."""
+    once = urllib.parse.unquote(text)
+    return any(key in form for form in (text, once, urllib.parse.unquote(once)))
+
+
 def fetch_year(year, key, get):
     items, total = [], 0
     for page in range(1, MAX_PAGES + 1):
         query = urllib.parse.urlencode(
             {"ServiceKey": key, "solYear": year, "pageNo": page, "numOfRows": PAGE_SIZE}
         )
-        page_items, total = parse_page(get(f"{ENDPOINT}?{query}"))
+        body = get(f"{ENDPOINT}?{query}")
+        page_items, total = parse_page(body)
+        # XML 문자 참조로 적힌 값은 파싱한 뒤에야 보이므로 본문과 값을 모두 본다.
+        values = [value for item in page_items for value in item.values()]
+        if any(leaks_key(text, key) for text in (body.decode("utf-8", "replace"), *values)):
+            raise Failure(f"{year}년: 응답에 인증키가 들어 있습니다")
         items += page_items
         if len(items) >= total or not page_items:
             break
@@ -201,10 +221,18 @@ def apply_overrides(years, overrides):
         holidays = kept
 
     for entry in overrides.get("add", []):
-        if not isinstance(entry, dict) or set(entry) - {"date", "name"}:
-            raise Failure(f"{OVERRIDES} add: date 와 name 만 씁니다")
+        if (
+            not isinstance(entry, dict)
+            or set(entry) - {"date", "name", "onlyIfMissing"}
+            or not isinstance(entry.get("onlyIfMissing", False), bool)
+        ):
+            raise Failure(f"{OVERRIDES} add: date, name 과 선택 항목 onlyIfMissing 만 씁니다")
         check_entry(entry, f"{OVERRIDES} add")
-        if entry["date"][:4] not in years:
+        if entry.get("onlyIfMissing"):
+            # API 에 없는 날만 채운다. 아직 받지 못한 해는 건너뛴다.
+            if entry["date"][:4] not in years or any(h["date"] == entry["date"] for h in holidays):
+                continue
+        elif entry["date"][:4] not in years:
             raise Failure(f"{OVERRIDES} add: 받아 둔 해 밖의 날짜입니다")
         holidays.append(entry)
     return unique_sorted(holidays)
@@ -232,6 +260,10 @@ def write_if_changed(path, text):
 
 def render(root, years):
     holidays = apply_overrides(years, read_json(root / OVERRIDES, OVERRIDES))
+    days = {h["date"] for h in holidays}
+    for year in sorted(years):
+        if int(year) >= CONSTITUTION_DAY_FROM and f"{year}-07-17" not in days:
+            raise Failure(f"{year}년: 제헌절이 없습니다. {OVERRIDES} 에 넣으세요")
     return dump({
         "version": 1,
         "country": "KR",

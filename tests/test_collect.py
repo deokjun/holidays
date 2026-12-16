@@ -4,12 +4,14 @@
 """
 
 import contextlib
+import http.server
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.parse
@@ -46,6 +48,11 @@ def sample(year, extra=4):
     return [(f"{year}{d}", f"표본 {d}", "Y") for d in days]
 
 
+CONSTITUTION_DAYS = [
+    {"date": f"{year}-07-17", "name": "제헌절", "onlyIfMissing": True} for year in (2026, 2027, 2028)
+]
+
+
 def fake_get(years=None, broken=None):
     def get(url):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
@@ -69,8 +76,8 @@ class Base(unittest.TestCase):
         os.environ.pop("GITHUB_OUTPUT", None)
         os.environ.pop("GITHUB_STEP_SUMMARY", None)
 
-    def overrides(self, add=(), remove=()):
-        (self.root / c.OVERRIDES).write_text(json.dumps({"add": list(add), "remove": list(remove)}))
+    def overrides(self, add=(), remove=(), base=CONSTITUTION_DAYS):
+        (self.root / c.OVERRIDES).write_text(json.dumps({"add": [*base, *add], "remove": list(remove)}))
 
     def run_main(self, *argv, get=None, now=NOW):
         out = io.StringIO()
@@ -91,7 +98,7 @@ class CollectTests(Base):
         self.assertEqual(code, 0)
         data = self.output()
         self.assertEqual(data["years"], [2025, 2026, 2027, 2028])
-        self.assertEqual(len(data["holidays"]), 48)
+        self.assertEqual(len(data["holidays"]), 51)
         self.assertEqual(data["holidays"][0], {"date": "2025-01-01", "name": "표본 0101"})
 
     def test_key_is_sent_once_encoded(self):
@@ -119,7 +126,7 @@ class CollectTests(Base):
             return xml(items[(page - 1) * 5 : page * 5], total=len(items))
 
         self.assertEqual(self.run_main("collect", get=get)[0], 0)
-        self.assertEqual(sum(h["date"].startswith("2026") for h in self.output()["holidays"]), len(items))
+        self.assertEqual(sum(h["date"].startswith("2026") for h in self.output()["holidays"]), len(items) + 1)
 
     def test_far_year_may_be_empty_but_next_year_may_not(self):
         self.assertEqual(self.run_main("collect", get=fake_get({2028: []}))[0], 0)
@@ -206,6 +213,67 @@ class OverrideTests(Base):
         self.assertFalse((self.root / c.OUTPUT).exists())
 
 
+class ConstitutionDayTests(Base):
+    def on_day(self, day):
+        return [h["name"] for h in self.output()["holidays"] if h["date"] == day]
+
+    def test_not_duplicated_when_api_has_it(self):
+        items = sample(2026) + [("20260717", "API 제헌절", "Y")]
+        self.assertEqual(self.run_main("collect", get=fake_get({2026: items}))[0], 0)
+        self.assertEqual(self.on_day("2026-07-17"), ["API 제헌절"])
+        self.assertEqual(self.on_day("2027-07-17"), ["제헌절"])
+        self.assertEqual(self.on_day("2025-07-17"), [])
+
+    def test_year_not_published_yet_is_skipped(self):
+        self.assertEqual(self.run_main("collect", get=fake_get({2028: []}))[0], 0)
+        self.assertEqual(self.on_day("2028-07-17"), [])
+
+    def test_missing_year_fails_and_changes_nothing(self):
+        self.assertEqual(self.run_main("collect")[0], 0)
+        self.overrides(base=CONSTITUTION_DAYS[:2])
+        before = self.files()
+        for command in ("collect", "build"):
+            code, text = self.run_main(command)
+            self.assertEqual(code, 1)
+            self.assertIn("2028년: 제헌절이 없습니다", text)
+        self.assertEqual(self.files(), before)
+
+    def test_repository_overrides(self):
+        (self.root / c.OVERRIDES).write_bytes((REPO / c.OVERRIDES).read_bytes())
+        self.assertEqual(self.run_main("collect")[0], 0)
+        for day in ("2026-07-17", "2027-07-17", "2027-07-19", "2028-07-17"):
+            self.assertEqual(len(self.on_day(day)), 1, day)
+
+
+class RedirectTests(unittest.TestCase):
+    def test_redirect_is_not_followed(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(int(self.path.split("?")[0][1:] or 200))
+                self.send_header("Location", "/200?followed")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"}):
+            for status in (301, 302, 303, 307, 308):
+                url = f"http://127.0.0.1:{server.server_port}/{status}?ServiceKey=x"
+                with self.assertRaises(c.Failure) as caught:
+                    c.http_get(url)
+                self.assertEqual(str(caught.exception), f"HTTP 오류 {status}")
+        self.assertEqual(len(seen), 5)
+
+
 class SecretTests(Base):
     def assert_clean(self, text):
         for part in SECRET_PARTS:
@@ -228,10 +296,10 @@ class SecretTests(Base):
             lambda u: ValueError(u),
             lambda u: TimeoutError(u),
         ):
-            def urlopen(url, timeout, make=make):
+            def open_url(opener, url, data=None, timeout=None, make=make):
                 raise make(url)
 
-            with mock.patch("urllib.request.urlopen", urlopen):
+            with mock.patch("urllib.request.OpenerDirector.open", open_url):
                 self.check(c.http_get)
 
     def test_unexpected_exception_from_fetcher(self):
@@ -248,6 +316,22 @@ class SecretTests(Base):
             f"<response><header><resultCode>00</resultCode></header><body><totalCount>{SECRET}</totalCount></body></response>",
         ):
             self.check(lambda u, body=body: body.encode())
+
+    def test_key_in_item_values_changes_nothing(self):
+        self.assertEqual(self.run_main("collect")[0], 0)
+        before = self.files()
+        references = "".join(f"&#{ord(ch)};" for ch in SECRET)
+        forms = [SECRET, ENCODED, ENCODED.lower().replace("sekret", "SEKRET"), urllib.parse.quote(ENCODED, safe="")]
+        bodies = [xml(sample(2026) + [("20260901", f"이름 {form}", "Y")]) for form in forms]
+        bodies.append(xml(sample(2026) + [("20260901", "ref", "Y")]).replace(b"ref", references.encode()))
+        for given in (SECRET, ENCODED):
+            os.environ[c.KEY_ENV] = given
+            for body in bodies:
+                code, text = self.run_main("collect", get=fake_get(broken=(2026, body)))
+                self.assertEqual(code, 1)
+                self.assertIn("응답에 인증키", text)
+                self.assert_clean(text)
+                self.assertEqual(self.files(), before)
 
     def test_real_process_with_unreachable_proxy(self):
         """실제 urllib 경로를 별도 프로세스로 돌린다. 닫힌 포트를 프록시로 두어 밖으로 나가지 않는다."""
