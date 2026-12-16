@@ -1,4 +1,4 @@
-# haruweave-holidays
+# holidays
 
 한국 공휴일을 JSON 파일 하나로 내보냅니다. 원본은 한국천문연구원 [특일 정보 API](https://www.data.go.kr/data/15012690/openapi.do) 하나이고, 급한 변경은 사람이 보정 파일에 적습니다.
 
