@@ -1,4 +1,12 @@
 {
-  "checkedAt": "2026-12-16T05:44:27+00:00",
-  "result": "skipped-no-key"
+  "checkedAt": "2026-12-22T23:19:20+00:00",
+  "result": "ok",
+  "years": [
+    2025,
+    2026,
+    2027,
+    2028
+  ],
+  "holidayCount": 85,
+  "sha256": "55916c7aff85806d1d0f3e6858fefd1a66b6417e03d5060f4d86a8721dc6346f"
 }
